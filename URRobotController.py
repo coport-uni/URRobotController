@@ -59,6 +59,36 @@ joint_count = 6
 pose_length = 6
 max_rtde_frequency = 500.0
 
+# -- servo path for streaming joint targets (LeRobot integration) -----
+
+# ur_rtde documents these ranges for servoJ.
+servo_lookahead_min = 0.03
+servo_lookahead_max = 0.2
+servo_gain_min = 100.0
+servo_gain_max = 2000.0
+default_servo_lookahead = 0.1
+default_servo_gain = 300.0
+
+# Without a new servo target for this long the servo is stopped and the
+# robot holds its pose.
+default_command_timeout = 0.5
+
+# servoStop deceleration in m/s^2 of the tool; gentle, because the
+# servo path only streams small steps.
+servo_stop_decel = 2.0
+servo_settle_timeout = 1.0
+
+# The watchdog thread checks the command gap and kicks the controller
+# watchdog at this interval. The controller watchdog shuts the control
+# script down if the kicks stop for longer than 1 / min_frequency,
+# which covers a dead client process or a lost network.
+watchdog_kick_interval = 0.05
+controller_watchdog_min_frequency = 2.0
+
+# Time allowed for the safety status to clear after the controller has
+# accepted an unlock.
+protective_unlock_timeout = 3.0
+
 # Settling tolerances for the asynchronous move completion check.
 # These are deliberately looser than the accuracy the specification
 # asks for in section 8, so that acceptance testing measures the
@@ -413,9 +443,12 @@ class URRobotController:
             command fails mid-motion. The default of False follows
             specification section 4.4 item 4, where a gripper failure
             is recorded but the motion continues.
+        command_timeout: Seconds without a new :meth:`servo_j` target
+            after which the servo is stopped and the robot holds.
 
     Raises:
-        ValueError: If ``rtde_frequency`` is outside 0 to 500 Hz.
+        ValueError: If ``rtde_frequency`` is outside 0 to 500 Hz, or
+            ``command_timeout`` is not positive.
     """
 
     def __init__(
@@ -428,11 +461,16 @@ class URRobotController:
         camera_enabled: bool = True,
         connect_timeout: float = default_connect_timeout,
         abort_motion_on_gripper_fault: bool = False,
+        command_timeout: float = default_command_timeout,
     ) -> None:
         if not 0.0 < rtde_frequency <= max_rtde_frequency:
             raise ValueError(
                 f"rtde_frequency must be within 0 to "
                 f"{max_rtde_frequency} Hz, got {rtde_frequency}"
+            )
+        if command_timeout <= 0.0:
+            raise ValueError(
+                f"command_timeout must be positive, got {command_timeout}"
             )
 
         self.robot_ip = robot_ip
@@ -470,6 +508,30 @@ class URRobotController:
         self._async_kind = ""
         self._async_target: list[float] = []
         self._fired_gripper_target: int | None = None
+
+        # Servo session state. The lock serialises every control
+        # interface call made while a session runs, because the
+        # watchdog thread calls into the same interface.
+        self.command_timeout = command_timeout
+        self._servo_lock = threading.RLock()
+        self._servo_active = False
+        self._servo_last_command = 0.0
+        self._servo_watchdog_thread: threading.Thread | None = None
+        self._servo_session = 0
+        self.servo_timeout_count = 0
+        # Monotonic time servoStop was last issued, i.e. when the robot
+        # was told to hold. Session teardown after it takes about 1 s
+        # more, spent in ur_rtde disconnecting the control interface.
+        self.last_servo_stop_time: float | None = None
+
+        # Latest-wins gripper worker: the caller overwrites one slot
+        # and the worker only ever sends the newest target.
+        self._gripper_slot_cond = threading.Condition()
+        self._gripper_slot: tuple[int, int, int] | None = None
+        self._gripper_worker_thread: threading.Thread | None = None
+        self._gripper_worker_stop = False
+        self._gripper_last_sent: int | None = None
+        self.gripper_worker_error: WorkCellError | None = None
 
     # =================================================================
     # Lifecycle (specification section 4.1)
@@ -517,6 +579,8 @@ class URRobotController:
 
     def disconnect(self) -> None:
         """Stop any motion and release every interface."""
+        self.servo_stop()
+        self.stop_gripper_worker()
         if self._watch_thread is not None:
             self._watch_thread.join(timeout=gripper_settle_timeout)
             self._watch_thread = None
@@ -641,6 +705,7 @@ class URRobotController:
 
     def release_motion(self) -> None:
         """Give up RTDE external control and return to IDLE."""
+        self.servo_stop()
         self._release_control()
         if self._mode is Mode.motion:
             self._mode = Mode.idle
@@ -846,6 +911,55 @@ class URRobotController:
                 "robot is in emergency stop", interface="rtde"
             )
 
+    def unlock_protective_stop(self) -> None:
+        """Release a protective stop through the Dashboard server.
+
+        A protective stop kills the RTDE control script, so any servo
+        session and control interface are dropped first; the next
+        motion takes control again. UR documents that an unlock may be
+        refused shortly after the stop occurs; on the bench controller
+        (PolyScope 5.25.2) a stop raised by ``triggerProtectiveStop``
+        was unlocked 0.5 s after it. The operator should inspect the
+        cause first, which is why callers must opt in to calling this
+        automatically.
+
+        Raises:
+            ProgramError: If the controller refused the unlock, or the
+                stop was still active after the timeout.
+        """
+        self.servo_stop()
+        self._release_control()
+        if self._mode is Mode.motion:
+            self._mode = Mode.idle
+        # A safety popup left open on the pendant blocks the unlock.
+        self.dashboard_command("close safety popup")
+        reply = self._checked_dashboard_command("unlock protective stop")
+        # A refusal ("Cannot unlock protective stop ...") carries none
+        # of the generic failure markers, so accept only the success
+        # reply.
+        if not reply.lower().startswith("protective stop releasing"):
+            raise ProgramError(
+                "controller refused to unlock the protective stop",
+                interface="dashboard",
+                response=reply,
+            )
+        # RTDE clears its flag before the Dashboard safety status
+        # follows, so wait until both agree the stop is gone.
+        receive = self._require_receive()
+        deadline = time.monotonic() + protective_unlock_timeout
+        while time.monotonic() < deadline:
+            if not receive.isProtectiveStopped() and (
+                "PROTECTIVE_STOP" not in self.safety_status().upper()
+            ):
+                return
+            time.sleep(watch_interval * 10)
+        raise ProgramError(
+            f"protective stop still active {protective_unlock_timeout} s "
+            f"after the unlock was accepted",
+            interface="dashboard",
+            response=reply,
+        )
+
     # =================================================================
     # Motion API (specification section 4.3)
     # =================================================================
@@ -959,6 +1073,304 @@ class URRobotController:
             # disconnect() will tear the script down.
             pass
 
+    # =================================================================
+    # Servo path for streaming joint targets (LeRobot integration)
+    # =================================================================
+
+    def servo_active(self) -> bool:
+        """Report whether a servo session is running.
+
+        Returns:
+            True between the first :meth:`servo_j` of a session and the
+            matching stop, whether explicit or by command timeout.
+        """
+        return self._servo_active
+
+    def servo_j(
+        self,
+        q: list[float],
+        time_s: float,
+        lookahead_time: float = default_servo_lookahead,
+        gain: float = default_servo_gain,
+    ) -> None:
+        """Stream one joint target to the robot in servo mode.
+
+        The first call opens a servo session: it takes RTDE control,
+        enables the controller watchdog and starts the watchdog thread.
+        Later calls only send the target. A session ends on
+        :meth:`servo_stop`, or by itself when no target arrives for
+        ``command_timeout`` seconds, after which the robot holds its
+        pose and the next call opens a new session.
+
+        Args:
+            q: Six target joint angles in radians, absolute.
+            time_s: Seconds the controller tracks this target, normally
+                one period of the caller's control loop.
+            lookahead_time: Trajectory smoothing in seconds, 0.03 to
+                0.2. Larger values smooth more and lag more.
+            gain: Proportional tracking gain, 100 to 2000.
+
+        Raises:
+            ValueError: If a value is out of range or not finite.
+            ProtectiveStopError: If the robot is in protective or
+                emergency stop; the session is ended.
+            ModeConflictError: If a stored program or a non-servo move
+                owns the robot.
+            MotionError: If the controller rejected the target; the
+                session is ended.
+        """
+        target = self._validate_vector(q, joint_count, "q")
+        if not (time_s > 0.0 and math.isfinite(time_s)):
+            raise ValueError(f"time_s must be positive, got {time_s}")
+        if not servo_lookahead_min <= lookahead_time <= servo_lookahead_max:
+            raise ValueError(
+                f"lookahead_time must be within {servo_lookahead_min} to "
+                f"{servo_lookahead_max} s, got {lookahead_time}"
+            )
+        if not servo_gain_min <= gain <= servo_gain_max:
+            raise ValueError(
+                f"gain must be within {servo_gain_min} to "
+                f"{servo_gain_max}, got {gain}"
+            )
+        if self._watch_thread is not None:
+            raise ModeConflictError(
+                "a non-blocking move is still running; wait for it "
+                "before streaming servo targets",
+                interface="rtde",
+            )
+
+        try:
+            self.check_protective_stop()
+        except ProtectiveStopError:
+            self.servo_stop()
+            raise
+
+        with self._servo_lock:
+            if not self._servo_active:
+                self._begin_servo_session()
+            assert self._control is not None
+            try:
+                accepted = self._control.servoJ(
+                    target, 0.0, 0.0, time_s, lookahead_time, gain
+                )
+            except RuntimeError as exc:
+                self._end_servo_session_locked()
+                raise MotionError(
+                    "servoJ failed",
+                    interface="rtde",
+                    response=str(exc),
+                ) from exc
+            if not accepted:
+                self._end_servo_session_locked()
+                raise MotionError(
+                    "controller rejected the servoJ target",
+                    interface="rtde",
+                )
+            self._servo_last_command = time.monotonic()
+
+    def servo_stop(self, decel: float = servo_stop_decel) -> None:
+        """End the servo session and bring the robot to rest.
+
+        Safe to call when no session runs.
+
+        Args:
+            decel: Tool deceleration in m/s^2.
+        """
+        with self._servo_lock:
+            if self._servo_active:
+                self._end_servo_session_locked(decel)
+        self._join_servo_watchdog()
+
+    def _begin_servo_session(self) -> None:
+        """Take control, enable the controller watchdog, start ours.
+
+        Must be called with ``_servo_lock`` held.
+
+        Raises:
+            ModeConflictError: If a stored program owns the robot or
+                the pendant is in local control.
+            ConnectionFailedError: If RTDE control cannot be opened.
+        """
+        self._enter_motion_mode()
+        control = self._require_control()
+        control.setWatchdog(controller_watchdog_min_frequency)
+        self._servo_active = True
+        self._servo_session += 1
+        self._servo_last_command = time.monotonic()
+        # A thread left from an earlier session exits on its own once
+        # it sees the session id change, so it is not joined here,
+        # where the lock it needs is held.
+        self._servo_watchdog_thread = threading.Thread(
+            target=self._servo_watchdog_loop,
+            args=(self._servo_session,),
+            name="servo-watchdog",
+            daemon=True,
+        )
+        self._servo_watchdog_thread.start()
+
+    def _end_servo_session_locked(
+        self, decel: float = servo_stop_decel
+    ) -> None:
+        """Stop the servo, wait for rest, and drop the control script.
+
+        Dropping the script is what disables the controller watchdog,
+        which ur_rtde cannot switch off once enabled; the next move or
+        servo session uploads a fresh script. Must be called with
+        ``_servo_lock`` held. Errors are swallowed because this also
+        runs after a protective stop, when the script is already gone.
+
+        Args:
+            decel: Tool deceleration in m/s^2.
+        """
+        try:
+            self.last_servo_stop_time = time.monotonic()
+            if self._control is not None:
+                try:
+                    self._control.servoStop(decel)
+                except RuntimeError:
+                    pass
+            deadline = time.monotonic() + servo_settle_timeout
+            while time.monotonic() < deadline:
+                try:
+                    speeds = self.joint_speeds()
+                except ConnectionFailedError:
+                    break
+                if max(abs(s) for s in speeds) < joint_speed_tolerance:
+                    break
+                time.sleep(watch_interval)
+            self._release_control()
+            if self._mode is Mode.motion:
+                self._mode = Mode.idle
+        finally:
+            # Cleared last so that servo_active() stays True until the
+            # robot is at rest and control has been released.
+            self._servo_active = False
+
+    def _join_servo_watchdog(self) -> None:
+        """Wait for a finished watchdog thread, unless called from it."""
+        thread = self._servo_watchdog_thread
+        if thread is None or thread is threading.current_thread():
+            return
+        thread.join(timeout=servo_settle_timeout + watchdog_kick_interval)
+        self._servo_watchdog_thread = None
+
+    def _servo_watchdog_loop(self, session: int) -> None:
+        """Enforce the command timeout and kick the controller watchdog.
+
+        Runs for the life of one servo session. The kicks come from
+        this thread rather than from :meth:`servo_j` so that a slow
+        caller, such as an agent waiting for its language model, is
+        handled by the command timeout instead of the controller
+        shutting the script down.
+
+        Args:
+            session: Id of the servo session this thread guards.
+        """
+        while True:
+            time.sleep(watchdog_kick_interval)
+            with self._servo_lock:
+                if not self._servo_active or self._servo_session != session:
+                    return
+                if self._protective_stop_active():
+                    # The stop has already killed the control script;
+                    # kicking it would only fail until the timeout.
+                    self._end_servo_session_locked()
+                    return
+                idle = time.monotonic() - self._servo_last_command
+                if idle > self.command_timeout:
+                    self.servo_timeout_count += 1
+                    self._end_servo_session_locked()
+                    return
+                try:
+                    assert self._control is not None
+                    self._control.kickWatchdog()
+                except (RuntimeError, AssertionError):
+                    self._end_servo_session_locked()
+                    return
+
+    def _protective_stop_active(self) -> bool:
+        """Report a protective or emergency stop, False if unknown.
+
+        Returns:
+            True when RTDE reports either stop.
+        """
+        if not self._receive_connected():
+            return False
+        assert self._receive is not None
+        return bool(
+            self._receive.isProtectiveStopped()
+            or self._receive.isEmergencyStopped()
+        )
+
+    def inverse_kinematics(
+        self, pose: list[float], q_near: list[float] | None = None
+    ) -> list[float]:
+        """Solve the controller's inverse kinematics for a TCP pose.
+
+        Uses the calibrated kinematics and the active TCP of the
+        controller, so no robot model is needed on this side. Opens
+        RTDE control if it is not open yet.
+
+        Args:
+            pose: Six pose elements, metres then rotation vector.
+            q_near: Six joint angles in radians; the solution closest
+                to them is returned. Defaults to the measured joints.
+
+        Returns:
+            Six joint angles in radians.
+
+        Raises:
+            ValueError: If an input has the wrong length.
+            MotionError: If the pose has no solution.
+            ModeConflictError: If a stored program owns the robot.
+        """
+        target = self._validate_vector(pose, pose_length, "pose")
+        near = self._validate_vector(
+            q_near if q_near is not None else self.joints(),
+            joint_count,
+            "q_near",
+        )
+        with self._servo_lock:
+            if not self._control_connected():
+                self._enter_motion_mode()
+            control = self._require_control()
+            if not control.getInverseKinematicsHasSolution(target, near):
+                raise MotionError(
+                    "no inverse kinematics solution for the pose",
+                    interface="rtde",
+                    response=str(target),
+                )
+            return list(control.getInverseKinematics(target, near))
+
+    def forward_kinematics(self, q: list[float] | None = None) -> list[float]:
+        """Compute the TCP pose for a joint vector.
+
+        ur_rtde returns the flange pose when only ``q`` is given, so the
+        active TCP offset is passed explicitly; the result then matches
+        :meth:`tcp_pose` and the input of :meth:`inverse_kinematics`.
+
+        Args:
+            q: Six joint angles in radians. Defaults to the measured
+                joints.
+
+        Returns:
+            Six pose elements, metres then rotation vector.
+
+        Raises:
+            ValueError: If ``q`` has the wrong length.
+            ModeConflictError: If a stored program owns the robot.
+        """
+        joints = self._validate_vector(
+            q if q is not None else self.joints(), joint_count, "q"
+        )
+        with self._servo_lock:
+            if not self._control_connected():
+                self._enter_motion_mode()
+            control = self._require_control()
+            return list(
+                control.getForwardKinematics(joints, control.getTCPOffset())
+            )
+
     def wait_motion_done(self, timeout: float = 60.0) -> MotionResult | None:
         """Wait for a non-blocking motion to finish.
 
@@ -1033,6 +1445,12 @@ class URRobotController:
             MotionError: If the controller rejected the move.
             ModeConflictError: If a stored program owns the robot.
         """
+        if self._servo_active:
+            raise ModeConflictError(
+                f"a servo session is running; call servo_stop() before "
+                f"{kind}()",
+                interface="rtde",
+            )
         if self._watch_thread is not None:
             self.wait_motion_done()
 
@@ -1699,6 +2117,84 @@ class URRobotController:
             object_detected_opening,
             object_detected_closing,
         )
+
+    def gripper_set_target(
+        self,
+        position: int,
+        speed: int = gripper_value_max,
+        force: int = 128,
+    ) -> None:
+        """Hand a gripper target to the background worker and return.
+
+        Meant for a fixed-rate control loop that must not wait for the
+        gripper socket. The worker keeps one slot and only sends the
+        newest target, so targets written faster than the gripper
+        accepts them are skipped rather than queued. A target equal to
+        the last one sent is not resent. The worker starts on first
+        use; a failure is kept in :attr:`gripper_worker_error`.
+
+        Args:
+            position: Target position, 0 open to 255 closed.
+            speed: Travel speed, 0 to 255.
+            force: Grip force, 0 to 255.
+
+        Raises:
+            ValueError: If a value is outside 0 to 255.
+        """
+        for name, value in (
+            ("position", position),
+            ("speed", speed),
+            ("force", force),
+        ):
+            if not gripper_value_min <= int(value) <= gripper_value_max:
+                raise ValueError(
+                    f"{name} must be within {gripper_value_min} to "
+                    f"{gripper_value_max}, got {value}"
+                )
+        with self._gripper_slot_cond:
+            self._gripper_slot = (int(position), int(speed), int(force))
+            self._gripper_slot_cond.notify()
+        if self._gripper_worker_thread is None:
+            self._gripper_worker_stop = False
+            self._gripper_worker_thread = threading.Thread(
+                target=self._gripper_worker_loop,
+                name="gripper-worker",
+                daemon=True,
+            )
+            self._gripper_worker_thread.start()
+
+    def stop_gripper_worker(self) -> None:
+        """Stop the gripper worker after its current command."""
+        thread = self._gripper_worker_thread
+        if thread is None:
+            return
+        with self._gripper_slot_cond:
+            self._gripper_worker_stop = True
+            self._gripper_slot_cond.notify()
+        thread.join(timeout=gripper_move_timeout)
+        self._gripper_worker_thread = None
+        self._gripper_last_sent = None
+
+    def _gripper_worker_loop(self) -> None:
+        """Send the newest slot target until asked to stop."""
+        while True:
+            with self._gripper_slot_cond:
+                while self._gripper_slot is None and not (
+                    self._gripper_worker_stop
+                ):
+                    self._gripper_slot_cond.wait()
+                if self._gripper_worker_stop:
+                    return
+                position, speed, force = self._gripper_slot
+                self._gripper_slot = None
+            if position == self._gripper_last_sent:
+                continue
+            try:
+                self.gripper_move(position, speed, force, wait=False)
+                self._gripper_last_sent = position
+                self.gripper_worker_error = None
+            except (GripperError, ConnectionFailedError) as exc:
+                self.gripper_worker_error = exc
 
     # =================================================================
     # Wrist camera (specification section 4.6)

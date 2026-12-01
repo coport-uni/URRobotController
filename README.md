@@ -176,6 +176,29 @@ Expected: every trigger mode within its bound.
 V5 PASS
 ```
 
+### Feature 6 — servo path for streaming joint targets
+
+For a fixed-rate caller such as a LeRobot Robot class. `servo_j(q,
+time_s)` streams one absolute joint target; the first call opens a
+servo session, and the session ends on `servo_stop()` or after
+`command_timeout` (default 0.5 s) without a new target, with the robot
+holding its pose. Also added: `inverse_kinematics()` and
+`forward_kinematics()` on the controller's calibrated kinematics,
+`unlock_protective_stop()`, and the non-blocking, latest-wins
+`gripper_set_target()`. **The arm and the fingers move; V8 triggers
+protective stops.**
+
+```bash
+PYTHONPATH=.:claude_test python claude_test/verify_servo_joint1.py
+PYTHONPATH=.:claude_test python claude_test/verify_gripper_worker.py
+PYTHONPATH=.:claude_test python claude_test/verify_protective_unlock.py
+```
+
+V6 needs the external cameras at `/dev/video18-20` (see
+coport-uni/LerobotUR7eAgent `scripts/camera/`). Expected: joint 1
+moves +10 deg and back within about 0.001 deg, loop period 50 ms, and
+the servo stops about 0.5 s after the last target.
+
 ### All of them, in order
 
 ```bash

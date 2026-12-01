@@ -149,3 +149,31 @@ gripper was firewalled off, so it was verified first.
       procedure. T06, T07 and T10 are recorded as **not verified**,
       with the reason for each
 - [x] Merge to `main`
+
+## Task 4 — Add a servo path for LeRobot integration (2026-12-01)
+
+Request: extend URRobotController so a LeRobot Robot class
+(coport-uni/LerobotUR7eAgent `ur7e_follower`) can stream joint targets
+at a fixed rate. Spec: LerobotUR7eAgent
+`docs/UR7e_LeRobot_agent_개발사양서.md` §2.3. Approved by the user on
+2026-12-01; hardware runs may proceed without per-run confirmation.
+Backup of the touched files: `/workspace/Archive/URrobotController_backup_20261201/`.
+
+- [x] servo_j(q, time, lookahead, gain) over ur_rtde servoJ
+- [x] servo_stop() with deceleration
+- [x] Command watchdog: stop the servo after command_timeout_s
+      without a new target, plus the controller-side setWatchdog
+- [x] unlock_protective_stop() over the Dashboard server
+- [x] Public inverse_kinematics() and forward_kinematics()
+- [x] Latest-wins gripper worker thread
+- [x] claude_test/verify_servo_joint1.py: hold 60 s, move joint 1 by
+      10 deg and back, compare camera frames before, after and on
+      return (see LP §3, §5)
+- [x] Hardware verification on 192.168.1.238
+- [ ] PR with the real console output in Testing
+- [x] claude_test/verify_gripper_worker.py: latest-wins worker on the
+      Hand-E (V7)
+- [x] claude_test/verify_protective_unlock.py: stationary protective
+      stop, early and late unlock, servo afterwards (V8)
+- [x] LearnedPatterns: FK flange gotcha, teardown cost, watchdog
+      pairing, probe starvation, documented-vs-measured limit
