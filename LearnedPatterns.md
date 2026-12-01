@@ -87,6 +87,20 @@ reused rather than rediscovered. Format per CLAUDE.md section 10.
   around `=`, but Ruff's E251 forbids it around keyword arguments.
   Ruff is machine-checked and gated by a hook, so it wins.
   (from ToDo#1 implementation)
+- **ur_rtde `getForwardKinematics(q)` returns the flange pose** when no
+  TCP offset is passed, even though its docstring says the active TCP
+  is used; on this cell that was 164.6 mm off `getActualTCPPose()`.
+  `getInverseKinematics` does use the active TCP. Always pass
+  `getTCPOffset()` as the second argument. (from ToDo#4 V6)
+- **ur_rtde control teardown costs about 1 s**: `disconnect()` took
+  ~500 ms and releasing the interface object ~500 ms more, while
+  `servoStop` itself took 12 ms. Never put a control-interface
+  disconnect on a path that must react fast; stop the motion first and
+  tear down afterwards. (from ToDo#4 V6)
+- **ur_rtde `setWatchdog` cannot be switched off** once enabled for a
+  control script, so a servo session that enables it must end by
+  dropping the script. Always pair `setWatchdog` with a session end
+  that releases control. (from ToDo#4 implementation)
 
 ---
 
@@ -105,6 +119,16 @@ reused rather than rediscovered. Format per CLAUDE.md section 10.
   only reachable once port 63352 opened. Never read "cannot connect" as
   evidence that the code behind the connection is correct.
   (from ToDo#1 V3)
+- **Verification probes must not starve the loop they verify**: grabbing
+  camera frames synchronously paused the 20 Hz servo stream for ~0.6 s,
+  which tripped the 0.5 s command timeout and showed up as a 760 ms
+  `servo_j` call. Always read evidence sensors in background threads
+  during a real-time loop. (from ToDo#4 V6)
+- **A documented controller limit is not a measured one**: the 5 s
+  early-unlock refusal assumed from UR documentation did not occur on
+  PolyScope 5.25.2 for a `triggerProtectiveStop` stop (unlocked after
+  0.5 s). Never write an untested controller limit into a docstring
+  as fact. (from ToDo#4 V8)
 
 ---
 
