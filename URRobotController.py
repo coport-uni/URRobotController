@@ -943,10 +943,14 @@ class URRobotController:
                 interface="dashboard",
                 response=reply,
             )
+        # RTDE clears its flag before the Dashboard safety status
+        # follows, so wait until both agree the stop is gone.
         receive = self._require_receive()
         deadline = time.monotonic() + protective_unlock_timeout
         while time.monotonic() < deadline:
-            if not receive.isProtectiveStopped():
+            if not receive.isProtectiveStopped() and (
+                "PROTECTIVE_STOP" not in self.safety_status().upper()
+            ):
                 return
             time.sleep(watch_interval * 10)
         raise ProgramError(
@@ -1267,6 +1271,11 @@ class URRobotController:
             with self._servo_lock:
                 if not self._servo_active or self._servo_session != session:
                     return
+                if self._protective_stop_active():
+                    # The stop has already killed the control script;
+                    # kicking it would only fail until the timeout.
+                    self._end_servo_session_locked()
+                    return
                 idle = time.monotonic() - self._servo_last_command
                 if idle > self.command_timeout:
                     self.servo_timeout_count += 1
@@ -1278,6 +1287,20 @@ class URRobotController:
                 except (RuntimeError, AssertionError):
                     self._end_servo_session_locked()
                     return
+
+    def _protective_stop_active(self) -> bool:
+        """Report a protective or emergency stop, False if unknown.
+
+        Returns:
+            True when RTDE reports either stop.
+        """
+        if not self._receive_connected():
+            return False
+        assert self._receive is not None
+        return bool(
+            self._receive.isProtectiveStopped()
+            or self._receive.isEmergencyStopped()
+        )
 
     def inverse_kinematics(
         self, pose: list[float], q_near: list[float] | None = None
