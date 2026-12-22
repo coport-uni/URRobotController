@@ -165,7 +165,7 @@ Pair it with "Restrict inbound network access to a specific subnet".
 - [RTDE Python Client Library](https://github.com/UniversalRobots/RTDE_Python_Client_Library)
 - [Securely enable external access to services on UR cobots](https://www.universal-robots.com/articles/ur/cybersecurity/securely-enable-external-access-to-services-on-ur-cobots/)
 - [CVE-2026-8153](https://www.universal-robots.com/articles/ur/cybersecurity/cve-2026-8153-command-injection-in-the-polyscope-5-dashboard-server/)
-- `docs/UR_e-Series_Software_Handbook_PolyScope5_SW5.19_en.pdf`
+- `docs/UR_e-Series_Software_Handbook_PolyScope5_SW5.26_en.pdf`
 - `docs/UR_Connectivity_Kit_PolyScope5X_723-162-00_en.pdf`
 
 UR ships no official Python library beyond RTDE; the library that spans

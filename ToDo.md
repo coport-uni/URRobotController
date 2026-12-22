@@ -177,3 +177,11 @@ Backup of the touched files: `/workspace/Archive/URrobotController_backup_202612
       stop, early and late unlock, servo afterwards (V8)
 - [x] LearnedPatterns: FK flange gotcha, teardown cost, watchdog
       pairing, probe starvation, documented-vs-measured limit
+
+## ToDo#5 — Update the Software Handbook to SW 5.26 (issue #5)
+
+- [x] Replace docs/UR_e-Series_Software_Handbook_PolyScope5_SW5.19_en.pdf
+      with the SW 5.26 edition from universal-robots.com
+      (manuals/EN/PDF/SW5_26/Poly5_handbook_online, built 2026-11-26;
+      first pages read "SW 5.26")
+- [x] Fix the reference in docs/VerificationReport.md
