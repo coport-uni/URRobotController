@@ -185,3 +185,19 @@ Backup of the touched files: `/workspace/Archive/URrobotController_backup_202612
       (manuals/EN/PDF/SW5_26/Poly5_handbook_online, built 2026-11-26;
       first pages read "SW 5.26")
 - [x] Fix the reference in docs/VerificationReport.md
+
+## ToDo#7 — Record PolyScope 5.26 changes and what has run on 5.26.4 (issue #7)
+
+Requested and confirmed by the user on 2026-12-28 (downstream
+coport-uni/InnoCORESDL_Sungwoo#82). Documentation only.
+
+- [x] Compare the SW 5.19 handbook (`ef27c98^`) with the SW 5.26
+      handbook, sentence by sentence; no 5.25 edition available
+- [x] docs/VerificationReport.md: new section 6 "PolyScope 5.26" —
+      handbook changes that touch this class, what ran on 5.26.4 in
+      InnoCORESDL cell6/cell7, what has not; Sources renumbered to 7
+- [x] LearnedPatterns §5: SSH rewrites the block list, the handbook
+      does not cover Dashboard/RTDE/URScript, pre-5.25 backups
+      (see LP §4 documented-vs-measured limit)
+- [ ] Not done: 5.25–5.26.4 release notes; RTDE control, gripper,
+      camera and protective-stop unlock on 5.26

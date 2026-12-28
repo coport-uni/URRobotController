@@ -152,3 +152,16 @@ reused rather than rediscovered. Format per CLAUDE.md section 10.
   gripper and camera protocols have to be implemented directly; the
   library that spans RTDE plus Dashboard plus Interpreter is C++.
   (from ToDo#1 reference research)
+- **Enabling SSH on PolyScope 5.26 rewrites the inbound block list** to
+  `1-21,23-5899,5901-65535` (handbook p. 250), which covers the URCap
+  ports 4242 and 63352 that the firewall fix above opens. Always
+  re-check Settings -> Security -> General after enabling SSH. (from
+  ToDo#7 handbook comparison)
+- **The Software Handbook does not document the Dashboard, RTDE or
+  URScript interfaces**, so a handbook diff cannot show that an upgrade
+  left this class unaffected. Always re-run the class's own paths on
+  the new version, and read the release notes, before trusting it
+  there. (from ToDo#7)
+- **Backups made before PolyScope 5.25 cannot be restored on 5.26**
+  (handbook p. 248). Always back up the controller again right after
+  upgrading. (from ToDo#7 handbook comparison)
