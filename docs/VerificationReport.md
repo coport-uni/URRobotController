@@ -159,7 +159,65 @@ Pair it with "Restrict inbound network access to a specific subnet".
 
 ---
 
-## 6. Sources
+## 6. PolyScope 5.26
+
+Everything above was measured on PolyScope 5.25.2. On 2026-12-28 two
+other UR7e controllers that run this class, InnoCORESDL cell6
+(`192.168.0.143`) and cell7 (`192.168.0.144`), were upgraded to
+PolyScope 5.26.4.140676 (Dec 04 2026). This section records what the
+handbook says changed and how much of the class has run on 5.26.4.
+Sections 2 and 3 still stand for 5.25.2 only.
+
+### Handbook changes that touch this class
+
+The SW 5.19 handbook (replaced in `ef27c98`) was compared with
+`docs/UR_e-Series_Software_Handbook_PolyScope5_SW5.26_en.pdf`, sentence
+by sentence after `pdftotext`. No 5.25 edition was available, so the
+list mixes changes from 5.20 through 5.26. Pages are those of the 5.26
+edition.
+
+| Change | Page | Relevance |
+|---|---|---|
+| **Motion Version 2** (Installation → Motion → Motion Version): jerk-limited starts and stops for MoveL and MoveJ, speed and acceleration clamped to the robot limits, blend radii reduced dynamically | 190 | The handbook describes it for MoveL and MoveJ program nodes and does not say whether it also shapes the `movej` and `movel` that `ur_rtde`'s uploaded control script runs, which is how `move_j` and `move_l` move (`RTDEControlInterface.moveJ` and `moveL`). Not measured. Both InnoCORESDL controllers have `motionVersion="JERK_LIMITED"` in their installation. |
+| **OptiMove**: a speed option on a Move program node; with it, overlapping blends are shrunk instead of the waypoint being skipped | 90–92, 107, 110 | A program-tree option, so it only affects `.urp` programs started with `dashboard_command("play")`. |
+| **Motion Limits** (Installation → Motion): caps on the acceleration force and moment applied to the payload | 190–191 | An installation setting. Its effect on URScript motion was not measured. |
+| Enabling SSH writes `1-21,23-5899,5901-65535` into the inbound block list | 250 | That list covers 4242 and 63352, which section 5 leaves open for the camera and gripper URCaps. After enabling SSH, re-check the field. Not tried on this controller. |
+| Backups made before 5.25 cannot be restored on 5.26 | 248 | Not a code issue. Back up the controller again after upgrading. |
+
+The handbook is a pendant manual. It does not cover the Dashboard,
+RTDE or URScript interfaces, so it cannot rule out changes to them;
+the release notes for 5.25 through 5.26.4 would be the source for
+that, and they have not been reviewed.
+
+### What has run on 5.26.4
+
+InnoCORESDL's `UrArmCell` runs pendant-taught `Test1.urp` programs
+through this class. On cell7 and cell6 on 2026-12-28, with the
+operator's approval, `UR_MOTION=1 pytest claude_test/test_ur_arm_cell.py`
+passed 26 of 26 on each, and the L2 scenario `ur_test1.yaml` completed
+12 of 12 steps, ending 0.009° (cell7) and 0.006° (cell6) from the last
+waypoint. Records are in InnoCORESDL_Sungwoo: `ToDo.md`,
+`claude_test/l2_ur_test1_20261228.md`,
+`docs/media/m2_motion_tests_cell{7,6}_5264_20261228.mp4`.
+
+That exercised:
+
+- `connect()` with the gripper and camera disabled, so RTDE receive and
+  the Dashboard only, and `disconnect()`
+- `joints()` and `joint_speeds()`
+- `dashboard_command()` with `load`, `get loaded program`, `play`,
+  `stop`, `programState`, `robotmode`, `safetystatus` and
+  `is in remote control`
+
+**Not yet run on 5.26:** RTDE control (`move_j`, `move_l`, the servo
+path, `acquire_motion()`), the gripper, the camera, the 500 Hz RTDE
+limit, `power on` and `brake release`, and the protective-stop unlock,
+whose 0.5 s early unlock was measured on 5.25.2 only (ToDo#4 V8,
+`LearnedPatterns.md` §4).
+
+---
+
+## 7. Sources
 
 - [UR client libraries for external monitoring and control](https://www.universal-robots.com/developer/client-libraries-for-external-monitoring-and-control/)
 - [RTDE Python Client Library](https://github.com/UniversalRobots/RTDE_Python_Client_Library)
